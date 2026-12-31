@@ -1,0 +1,10 @@
+[package]
+name = "cvarport-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/cvarport-rs"
+
+[dependencies]
+highs = "2.4"
+rayon = "1.12"

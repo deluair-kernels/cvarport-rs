@@ -1,0 +1,13 @@
+[package]
+name = "cvarport-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/deluair/cvarport-rs"
+
+[dependencies]
+cvarport-core = { path = "../cvarport-core" }
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
