@@ -1,6 +1,11 @@
 //! Equal-probability scenarios, row-major decimal returns.
 use rayon::prelude::*;
+mod input;
+mod rolling;
 mod solve;
+pub use input::Panel;
+pub use rolling::Bootstrap;
+const BLOCK: usize = 32;
 pub use solve::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +26,8 @@ pub enum Error {
 pub struct Scenarios {
     data: Vec<f64>,
     means: Vec<f64>,
+    blocks: Vec<[f64; BLOCK]>,
+    factor: std::sync::OnceLock<nalgebra::DMatrix<f64>>,
 }
 
 fn dot(x: &[f64], y: &[f64]) -> f64 {
@@ -50,13 +57,36 @@ impl Scenarios {
         }
         let mut means = vec![0.; assets];
         let n = data.len() / assets;
-        for row in data.chunks_exact(assets) {
-            add(&mut means, row, 1. / n as f64);
+        let mut correction = vec![0.; assets];
+        let mut constant = vec![true; assets];
+        let mut blocks = vec![[0.; BLOCK]; n.div_ceil(BLOCK) * assets];
+        for (i, row) in data.chunks_exact(assets).enumerate() {
+            for (j, &r) in row.iter().enumerate() {
+                constant[j] &= r == data[j];
+                let y = r / n as f64 - correction[j];
+                let sum = means[j] + y;
+                correction[j] = (sum - means[j]) - y;
+                means[j] = sum;
+                blocks[(i / BLOCK) * assets + j][i % BLOCK] = r;
+            }
+        }
+        for j in 0..assets {
+            if constant[j] {
+                means[j] = data[j];
+            }
         }
         if means.iter().any(|x| !x.is_finite()) {
             return Err(Error::Numerical);
         }
-        Ok(Self { data, means })
+        Ok(Self {
+            data,
+            means,
+            blocks,
+            factor: Default::default(),
+        })
+    }
+    pub fn observations(&self) -> usize {
+        self.data.len() / self.means.len()
     }
     pub fn means(&self) -> &[f64] {
         &self.means
@@ -89,56 +119,81 @@ impl Evaluator<'_> {
         self.evaluate(w, Risk::Cvar(alpha))?;
         Ok(self.gradient.iter().zip(w).map(|(g, x)| g * x).collect())
     }
-    pub fn evaluate(&mut self, w: &[f64], risk: Risk) -> Result<f64, Error> {
-        if w.len() != self.gradient.len() || w.iter().any(|x| !x.is_finite()) {
+    fn project(&mut self, w: &[f64]) -> Result<(), Error> {
+        if w.len() != self.gradient.len() || w.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid);
         }
+        let block = |dst: &mut [f64], cols: &[[f64; BLOCK]]| {
+            let mut sums = [0.; BLOCK];
+            for (col, &weight) in cols.iter().zip(w) {
+                for j in 0..BLOCK {
+                    sums[j] = (-weight).mul_add(col[j], sums[j]);
+                }
+            }
+            dst.copy_from_slice(&sums[..dst.len()]);
+        };
+        if self.set.data.len() >= 1_048_576 && rayon::current_num_threads() > 1 {
+            self.values
+                .par_chunks_mut(BLOCK)
+                .with_min_len(8)
+                .zip(self.set.blocks.par_chunks_exact(w.len()))
+                .for_each(|(dst, cols)| block(dst, cols));
+        } else {
+            for (dst, cols) in self
+                .values
+                .chunks_mut(BLOCK)
+                .zip(self.set.blocks.chunks_exact(w.len()))
+            {
+                block(dst, cols);
+            }
+        }
+        if !self.values.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return Err(Error::Numerical);
+        }
+        Ok(())
+    }
+    pub fn evaluate(&mut self, w: &[f64], risk: Risk) -> Result<f64, Error> {
+        self.project(w)?;
         let n = self.values.len();
         let rows = self.set.data.chunks_exact(w.len());
-        let mean = dot(w, &self.set.means);
         self.gradient.fill(0.);
-        if matches!(risk, Risk::Mad) {
-            let mut total = 0.;
-            let mut balance = 0.;
-            for row in rows {
-                let d = dot(row, w) - mean;
-                let s = if d == 0. { 0. } else { d.signum() } / n as f64;
-                total += d.abs();
-                add(&mut self.gradient, row, s);
-                balance += s;
-            }
-            add(&mut self.gradient, &self.set.means, -balance);
-            return self.checked(total / n as f64);
-        }
         let (alpha, path) = match risk {
             Risk::Cvar(a) => (a, false),
             Risk::Cdar(a) => (a, true),
-            _ => unreachable!(),
+            Risk::Mad => {
+                let mean = dot(w, &self.set.means);
+                let mut total = 0.;
+                let mut balance = 0.;
+                for (row, &loss) in rows.zip(&self.values) {
+                    let d = -loss - mean;
+                    let s = if d == 0. { 0. } else { d.signum() } / n as f64;
+                    total += d.abs();
+                    add(&mut self.gradient, row, s);
+                    balance += s;
+                }
+                add(&mut self.gradient, &self.set.means, -balance);
+                return self.checked(total / n as f64);
+            }
         };
         if !(0.0..1.0).contains(&alpha) {
             return Err(Error::Invalid);
-        }
-        if self.set.data.len() >= 262144 && rayon::current_num_threads() > 1 {
-            self.values
-                .par_iter_mut()
-                .with_min_len(128)
-                .zip(self.set.data.par_chunks_exact(w.len()))
-                .for_each(|(dst, row)| *dst = -dot(row, w));
-        } else {
-            for (dst, row) in self.values.iter_mut().zip(rows.clone()) {
-                *dst = -dot(row, w);
-            }
         }
         if path {
             let (mut wealth, mut high, mut peak) = (0., 0., 0);
             for (i, v) in self.values.iter_mut().enumerate() {
                 wealth -= *v;
+                if !wealth.is_finite() {
+                    return Err(Error::Numerical);
+                }
                 if wealth > high {
                     high = wealth;
                     peak = i + 1;
                 }
                 self.peaks[i] = peak;
                 *v = high - wealth;
+                if !v.is_finite() {
+                    return Err(Error::Numerical);
+                }
             }
         }
         self.scratch.copy_from_slice(&self.values);

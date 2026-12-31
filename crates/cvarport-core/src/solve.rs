@@ -1,7 +1,12 @@
 use super::*;
 use highs::{HighsModelStatus, Model, RowProblem, Sense};
 
-#[derive(Default)]
+use nalgebra::{DMatrix, DVector};
+const SCALE: f64 = 1000.;
+const TOL: f64 = 5e-11;
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Constraints {
     pub caps: Option<Vec<f64>>,
     pub groups: Vec<(Vec<f64>, f64, f64)>,
@@ -10,13 +15,15 @@ pub struct Constraints {
     pub cardinality: Option<usize>,
     pub min_buy: Option<Vec<f64>>,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Trading {
     pub initial: Vec<f64>,
     pub rates: Vec<f64>,
     pub max_turnover: Option<f64>,
     pub max_cost: Option<f64>,
 }
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Portfolio {
     pub weights: Vec<f64>,
     pub risk: f64,
@@ -25,6 +32,7 @@ pub struct Portfolio {
     pub turnover: f64,
     pub tracking_error: Option<f64>,
     pub iterations: usize,
+    pub master_bound: f64,
 }
 
 fn valid(x: &[f64], n: usize) -> bool {
@@ -34,35 +42,33 @@ fn positive(x: f64) -> bool {
     x >= 0. && x.is_finite()
 }
 
-impl Evaluator<'_> {
-    fn tracking(&mut self, w: &[f64], b: &[f64]) -> Result<f64, Error> {
-        let n = self.values.len() as f64;
-        for ((v, x), y) in self.gradient.iter_mut().zip(w).zip(b) {
-            *v = x - y;
-        }
-        let mean = dot(&self.gradient, self.set.means());
-        let rows = self.set.data.chunks_exact(w.len());
-        let mut sum = 0.;
-        for (v, row) in self.values.iter_mut().zip(rows.clone()) {
-            *v = dot(row, &self.gradient) - mean;
-            sum += *v * *v;
-        }
-        let te = (sum / n).sqrt();
-        self.gradient.fill(0.);
-        if te > 0. {
-            let mut balance = 0.;
-            for (v, row) in self.values.iter().zip(rows) {
-                let scale = v / (te * n);
-                add(&mut self.gradient, row, scale);
-                balance += scale;
-            }
-            add(&mut self.gradient, self.set.means(), -balance);
-        }
-        self.checked(te)
-    }
-}
-
 impl Scenarios {
+    fn tracking_factor(&self) -> Result<&DMatrix<f64>, Error> {
+        if let Some(f) = self.factor.get() {
+            return Ok(f);
+        }
+        let n = self.observations();
+        let m = self.means.len();
+        let centered = DMatrix::from_fn(n, m, |i, j| self.data[i * m + j] - self.means[j]);
+        if !centered.iter().all(|x| x.is_finite()) {
+            return Err(Error::Numerical);
+        }
+        let svd = nalgebra::linalg::SVD::try_new(centered, false, true, f64::EPSILON, 10000)
+            .ok_or(Error::Numerical)?;
+        let s = svd.singular_values;
+        if !s.iter().all(|x| x.is_finite()) {
+            return Err(Error::Numerical);
+        }
+        let cutoff = s[0] * n.max(m) as f64 * f64::EPSILON;
+        let rank = s.iter().take_while(|&&x| x > cutoff).count();
+        let vt = svd.v_t.ok_or(Error::Numerical)?;
+        let scale = (n as f64).sqrt();
+        let f = DMatrix::from_fn(rank, m, |i, j| s[i] / scale * vt[(i, j)]);
+        Ok(self.factor.get_or_init(|| f))
+    }
+    pub fn centered_rank(&self) -> Result<usize, Error> {
+        Ok(self.tracking_factor()?.nrows())
+    }
     pub fn minimize(
         &self,
         risk: Risk,
@@ -107,6 +113,19 @@ impl Scenarios {
         {
             return Err(Error::Invalid);
         }
+        let mut tracking = if let Some((b, limit)) = &c.tracking {
+            let f = self.tracking_factor()?;
+            Some((
+                f,
+                b,
+                *limit,
+                DVector::zeros(m),
+                DVector::zeros(f.nrows()),
+                DVector::zeros(m),
+            ))
+        } else {
+            None
+        };
         let mut lp = RowProblem::new();
         let x: Vec<_> = caps
             .iter()
@@ -115,13 +134,31 @@ impl Scenarios {
         let z = lp.add_column::<f64, _>(1., ..);
         let row = |a: &[f64]| x.iter().copied().zip(a.iter().copied()).collect::<Vec<_>>();
         lp.add_row(1.0..=1., x.iter().map(|&j| (j, 1.)));
+        let mut groups = Vec::with_capacity(c.groups.len());
         for (a, l, h) in &c.groups {
             if !valid(a, m) || !l.is_finite() || !h.is_finite() || l > h {
                 return Err(Error::Invalid);
             }
-            lp.add_row(*l..=*h, row(a));
+            // HiGHS drops tiny matrix entries on import. A change in units
+            // must not erase a whole group or weaken the feasibility check.
+            let scale = a.iter().fold(0_f64, |s, x| s.max(x.abs()));
+            if scale == 0. {
+                if *l > 0. || *h < 0. {
+                    return Err(Error::Solver(HighsModelStatus::Infeasible));
+                }
+                continue;
+            }
+            if *l > scale || *h < -scale {
+                return Err(Error::Solver(HighsModelStatus::Infeasible));
+            }
+            let lower = (l / scale).max(-1.);
+            let upper = (h / scale).min(1.);
+            let coeffs: Vec<_> = a.iter().map(|x| x / scale).collect();
+            lp.add_row(lower..=upper, row(&coeffs));
+            groups.push((coeffs, lower, upper));
         }
-        if c.cardinality.is_some() || c.min_buy.is_some() {
+        let integer = c.cardinality.is_some_and(|k| k < m) || buy.iter().any(|&v| v > 0.);
+        if integer {
             let mut flags = Vec::new();
             for i in 0..m {
                 let y = lp.add_integer_column(0., 0..=1);
@@ -152,20 +189,24 @@ impl Scenarios {
                 lp.add_row(..=t.initial[i], [(j, 1.), (d, -1.)]);
                 lp.add_row(..=-t.initial[i], [(j, -1.), (d, -1.)]);
                 trades.push((d, 1.));
-                costs.push((d, t.rates[i]));
+                costs.push((d, SCALE * t.rates[i]));
                 ret.push((d, -t.rates[i]));
             }
             if let Some(v) = t.max_cost {
-                lp.add_row(..=v, costs);
+                lp.add_row(..=v * SCALE, costs);
             }
             if let Some(v) = t.max_turnover {
                 lp.add_row(..=v, trades);
             }
         }
+        for (_, v) in &mut ret {
+            *v *= SCALE;
+        }
         let mut eval = self.evaluator();
         eval.evaluate(&vec![1. / m as f64; m], risk)?;
         let plane = |g: &[f64]| {
-            let mut r = row(g);
+            let mut r = Vec::with_capacity(m + 1);
+            r.extend(x.iter().zip(g).map(|(&j, &a)| (j, a * SCALE)));
             r.push((z, -1.));
             r
         };
@@ -174,6 +215,9 @@ impl Scenarios {
             .try_optimise(Sense::Minimise)
             .map_err(|_| Error::Numerical)?;
         model.make_quiet();
+        model
+            .try_set_option("threads", 1)
+            .map_err(|_| Error::Numerical)?;
         for key in [
             "primal_feasibility_tolerance",
             "dual_feasibility_tolerance",
@@ -181,13 +225,18 @@ impl Scenarios {
             "mip_rel_gap",
             "mip_abs_gap",
         ] {
-            model.set_option(key, 1e-9);
+            model
+                .try_set_option(key, 1e-10)
+                .map_err(|_| Error::Numerical)?;
         }
+        model
+            .try_set_option("small_matrix_value", 1e-12)
+            .map_err(|_| Error::Numerical)?;
         let mut out = Vec::new();
         for &target in targets {
             if let Some(v) = target {
                 model
-                    .try_add_row(v.., ret.iter().copied())
+                    .try_add_row(v * SCALE.., ret.iter().copied())
                     .map_err(|_| Error::Numerical)?;
             }
             for iterations in 1..=4096 {
@@ -197,26 +246,43 @@ impl Scenarios {
                 }
                 let solution = solved.get_solution();
                 let w = &solution.columns()[..m];
-                let lower = solved.objective_value();
+                let incumbent = solved.objective_value() / SCALE;
+                let lower = if integer {
+                    solved
+                        .double_info_value(c"mip_dual_bound")
+                        .map_err(|_| Error::Numerical)?
+                        / SCALE
+                } else {
+                    incumbent
+                };
                 model = Model::from(solved);
                 let value = eval.evaluate(w, risk)?;
-                if !lower.is_finite() || lower > value + 1e-8 {
+                if !lower.is_finite() || !incumbent.is_finite() || lower > value + TOL {
                     return Err(Error::Numerical);
                 }
-                let mut repeat = value > lower + 1e-8;
+                let mut repeat = value > incumbent + TOL;
                 if repeat {
                     model
                         .try_add_row(..=0., plane(eval.gradient()))
                         .map_err(|_| Error::Numerical)?;
                 }
                 let mut tracking_error = None;
-                if let Some((b, limit)) = &c.tracking {
-                    let te = eval.tracking(w, b)?;
-                    tracking_error = Some(te);
-                    if te > *limit + 1e-8 {
-                        let g = eval.gradient();
+                if let Some((f, b, limit, d, y, g)) = &mut tracking {
+                    for j in 0..m {
+                        d[j] = w[j] - b[j];
+                    }
+                    y.gemv(1., f, d, 0.);
+                    let te = y.norm();
+                    if !te.is_finite() {
+                        return Err(Error::Numerical);
+                    }
+                    if te > *limit + TOL {
+                        g.gemv_tr(SCALE / te, f, y, 0.);
                         model
-                            .try_add_row(..=limit + dot(g, b), row(g))
+                            .try_add_row(
+                                ..=*limit * SCALE + dot(g.as_slice(), b),
+                                row(g.as_slice()),
+                            )
                             .map_err(|_| Error::Numerical)?;
                         repeat = true;
                     }
@@ -236,8 +302,23 @@ impl Scenarios {
                 }
                 let net_return = dot(w, &self.means) - cost;
                 // Recheck the original constraints independently of the scaled master.
-                let tol = 1e-8;
-                if !net_return.is_finite()
+                if let Some((b, limit)) = &c.tracking {
+                    let mean = dot(w, &self.means) - dot(b, &self.means);
+                    let variance = self
+                        .data
+                        .chunks_exact(m)
+                        .map(|r| (dot(r, w) - dot(r, b) - mean).powi(2))
+                        .sum::<f64>()
+                        / self.observations() as f64;
+                    let te = variance.sqrt();
+                    if !te.is_finite() || te > *limit + 1e-10 {
+                        return Err(Error::Numerical);
+                    }
+                    tracking_error = Some(te);
+                }
+                let tol = 1e-9;
+                if value - lower > 1e-10
+                    || !net_return.is_finite()
                     || !turnover.is_finite()
                     || target.is_some_and(|v| net_return < v - tol)
                     || (w.iter().sum::<f64>() - 1.).abs() > tol
@@ -246,7 +327,7 @@ impl Scenarios {
                     })
                     || c.cardinality
                         .is_some_and(|k| w.iter().filter(|&&v| v > tol).count() > k)
-                    || c.groups.iter().any(|(a, l, h)| {
+                    || groups.iter().any(|(a, l, h)| {
                         let exposure = dot(a, w);
                         !exposure.is_finite() || exposure < l - tol || exposure > h + tol
                     })
@@ -265,6 +346,7 @@ impl Scenarios {
                     turnover,
                     tracking_error,
                     iterations,
+                    master_bound: lower,
                 });
                 break;
             }
